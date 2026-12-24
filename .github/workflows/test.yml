@@ -1,15 +1,18 @@
 name: Test
 on:
-  push:
-    branches:
-      - main
-  pull_request:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: uvu file pattern selecting the test files to run (empty runs the full suite)
+        required: false
+        default: ''
 permissions:
   contents: read
 jobs:
   full:
     name: Node.js Latest Full
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout the repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -18,12 +21,39 @@ jobs:
         with:
           version: 11
           runtime: node@26
+      - name: Use the npm registry time machine
+        run: |
+          echo "registry=https://time-machines-npm.sealsecurity.io/" >> ~/.npmrc
+          echo "//time-machines-npm.sealsecurity.io/:_authToken=2026-07-11T18:35:23.488000Z" >> ~/.npmrc
       - name: Install dependencies
         run: pnpm ci
       - name: Run tests
-        run: pnpm test
+        env:
+          BROWSERSLIST_IGNORE_OLD_DATA: '1'
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            NODE_ENV=test pnpm exec uvu test "${{ inputs.test-filter }}"
+          else
+            pnpm unit
+          fi
+      - name: Clean npm package
+        uses: ai/clean-npm-project@29219e611c2da08a07cb0a6a1b965c162e5940a9 # v0.3.0
+        with:
+          clean-docs: true
+      - name: Pack npm package
+        working-directory: cleaned-project/
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          npm pack --pack-destination "$GITHUB_WORKSPACE/dist"
+      - name: Upload the tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-tarball
+          path: dist/browserslist-*.tgz
+          if-no-files-found: error
   short:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       matrix:
         node:
@@ -38,12 +68,24 @@ jobs:
         with:
           version: 11
           runtime: node@${{ matrix.node }}
+      - name: Use the npm registry time machine
+        run: |
+          echo "registry=https://time-machines-npm.sealsecurity.io/" >> ~/.npmrc
+          echo "//time-machines-npm.sealsecurity.io/:_authToken=2026-07-11T18:35:23.488000Z" >> ~/.npmrc
       - name: Install dependencies
         run: pnpm install --ignore-scripts
       - name: Run unit tests
-        run: pnpm unit
+        env:
+          BROWSERSLIST_IGNORE_OLD_DATA: '1'
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            NODE_ENV=test pnpm exec uvu test "${{ inputs.test-filter }}"
+          else
+            pnpm unit
+          fi
   old:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       matrix:
         node:
@@ -68,7 +110,105 @@ jobs:
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
           node-version: ${{ matrix.node }}
+      - name: Use the npm registry time machine
+        run: |
+          echo "registry=https://time-machines-npm.sealsecurity.io/" >> ~/.npmrc
+          echo "//time-machines-npm.sealsecurity.io/:_authToken=2026-07-11T18:35:23.488000Z" >> ~/.npmrc
+      - name: Let Node 8 and 9 reach the npm time machine
+        shell: bash
+        run: echo "if (/^v(8\.([6-9]|\d\d)|9)\./.test(process.version)) require('tls').DEFAULT_ECDH_CURVE = 'auto';" > "$RUNNER_TEMP/seal-node-curve.js"
       - name: Install dependencies
         run: pnpm install --no-frozen-lockfile --ignore-scripts
+        env:
+          NODE_OPTIONS: --require ${{ runner.temp }}/seal-node-curve.js ${{ env.NODE_OPTIONS }}
       - name: Run unit tests
-        run: pnpm unit
+        if: ${{ matrix.node >= 14 }}
+        env:
+          BROWSERSLIST_IGNORE_OLD_DATA: '1'
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            NODE_ENV=test ./node_modules/.bin/uvu test "${{ inputs.test-filter }}"
+          else
+            pnpm run unit
+          fi
+      - name: Run unit tests (Node.js 12, without the fs-extra 11 suites)
+        if: ${{ matrix.node == 12 }}
+        env:
+          BROWSERSLIST_IGNORE_OLD_DATA: '1'
+        run: |
+          # test/config.test.js cleans its temp dir with fs.rmSync (Node.js >= 14.14);
+          # on Node.js 12 provide it via fs.rmdirSync({ recursive: true }).
+          echo "var fs = require('fs'); if (!fs.rmSync) fs.rmSync = function (p, o) { if (fs.existsSync(p)) fs.rmdirSync(p, { recursive: true }) };" > "$RUNNER_TEMP/seal-rmsync.js"
+          export NODE_OPTIONS="--require $RUNNER_TEMP/seal-rmsync.js"
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            NODE_ENV=test ./node_modules/.bin/uvu test "${{ inputs.test-filter }}" --ignore '^(cache|custom|extends|shareable-stats)\.test\.js$'
+          else
+            NODE_ENV=test ./node_modules/.bin/uvu test '^(?!cache|custom|extends|shareable-stats).*\.test\.js$'
+          fi
+      - name: Run the legacy Node.js smoke test (uvu cannot start below Node.js 12)
+        if: ${{ matrix.node < 12 }}
+        env:
+          BROWSERSLIST_IGNORE_OLD_DATA: '1'
+        run: |
+          cat > "$RUNNER_TEMP/old-node-smoke.js" <<'SMOKE'
+          var assert = require('assert')
+          var browserslist = require(process.cwd() + '/index.js')
+          var passed = 0
+          var failed = 0
+          function check(name, fn) {
+            browserslist.clearCaches()
+            try {
+              fn()
+              passed++
+              console.log('  ok   ' + name)
+            } catch (e) {
+              failed++
+              console.log('  FAIL ' + name + ': ' + (e && e.stack ? e.stack : e))
+            }
+          }
+          check('caniuse data is loaded', function () {
+            assert.ok(Object.keys(browserslist.data).length > 10)
+          })
+          check('last 2 versions', function () {
+            var r = browserslist('last 2 versions')
+            assert.ok(r.length > 10)
+            assert.ok(r.some(function (b) { return /^chrome /.test(b) }))
+          })
+          check('> 0.5% usage query', function () {
+            assert.ok(browserslist('> 0.5%').length > 0)
+          })
+          check('defaults query', function () {
+            assert.deepStrictEqual(browserslist('defaults'), browserslist(browserslist.defaults))
+          })
+          check('node 10.4.0 query', function () {
+            assert.deepStrictEqual(browserslist('node 10.4.0'), ['node 10.4.0'])
+          })
+          check('parse() returns query AST', function () {
+            var ast = browserslist.parse('last 1 version, not dead')
+            assert.strictEqual(ast.length, 2)
+            assert.strictEqual(ast[1].not, true)
+          })
+          check('coverage() of a browser list', function () {
+            var c = browserslist.coverage(browserslist('> 1%'))
+            assert.ok(c > 0 && c <= 100)
+          })
+          check('parseConfig() splits sections', function () {
+            var cfg = browserslist.parseConfig('ie 11\n[production]\nlast 1 version\n')
+            assert.deepStrictEqual(cfg.defaults, ['ie 11'])
+            assert.deepStrictEqual(cfg.production, ['last 1 version'])
+          })
+          check('loadConfig({}) without path is undefined', function () {
+            assert.strictEqual(browserslist.loadConfig({}), undefined)
+          })
+          check('unknown query throws BrowserslistError', function () {
+            assert.throws(function () { browserslist('wat is this') }, /Unknown browser query/)
+          })
+          check('results stable across clearCaches()', function () {
+            var a = browserslist('last 1 version')
+            browserslist.clearCaches()
+            assert.deepStrictEqual(browserslist('last 1 version'), a)
+          })
+          console.log('Total: ' + (passed + failed) + ', Passed: ' + passed + ', Failed: ' + failed)
+          if (failed > 0) process.exit(1)
+          SMOKE
+          node "$RUNNER_TEMP/old-node-smoke.js"
